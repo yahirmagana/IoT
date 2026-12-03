@@ -24,14 +24,14 @@ static const uint8_t REFILL_BUTTON_PIN = 16; // GPIO16, often D0
 static const uint8_t EMPTY_LED_PIN = 15;     // GPIO15, often D8
 
 static const uint8_t OLED_ADDRESS = 0x3C;
-static const uint8_t IR_ACTIVE_LEVEL = LOW; // Change to HIGH for an active-high sensor.
+static const uint8_t IR_ACTIVE_LEVEL = HIGH; // Change to HIGH for an active-high sensor.
 static const bool IR_ENABLED = true;
 
 static const float EMPTY_ON_G = 10.0f;
 static const float EMPTY_OFF_G = 15.0f;    // Hysteresis prevents LED flicker.
 static const float MIN_ATE_G = 5.0f;       // Minimum net food decrease for an ATE event.
 static const float WEIGHT_ACTIVITY_G = 5.0f; // Meaningful decrease that restarts the 30 s timer.
-static const float MIN_REFILL_RISE_G = 50.0f;
+static const float MIN_REFILL_RISE_G = 10.0f;
 static const float REFILL_STABLE_RANGE_G = 3.0f;
 static const uint32_t WEIGHT_PERIOD_MS = 300;
 static const uint32_t DISPLAY_PERIOD_MS = 700;
@@ -111,11 +111,11 @@ uint32_t stateChecksum(const PersistentState &state) {
   return hash;
 }
 
-void saveState() {
+bool saveState() {
   saved.magic = EEPROM_MAGIC;
   saved.checksum = stateChecksum(saved);
   EEPROM.put(0, saved);
-  EEPROM.commit();
+  return EEPROM.commit();
 }
 
 void loadState() {
@@ -472,33 +472,48 @@ void uploadNextEvent(uint32_t now) {
 void processSerialCommand(char *line) {
   if (strcmp(line, "help") == 0) {
     Serial.println("tare        tare with EMPTY bowl on scale");
-    Serial.println("cal 508.3   calibrate with known mass on bowl");
+    Serial.println("cal 348     calibrate with the 348 g mass on the bowl");
     Serial.println("status      print calibration and current weight");
     return;
   }
 
   if (strcmp(line, "tare") == 0) {
+    if (!scale.wait_ready_timeout(1500)) {
+      Serial.println("Tare aborted: HX711 is not responding.");
+      return;
+    }
     Serial.println("Taring. Keep the empty bowl still on the platform.");
-    scale.tare(20);
+    scale.tare(10);
+    int32_t previousOffset = saved.tare_offset;
     saved.tare_offset = (int32_t)scale.get_offset();
-    saveState();
+    if (!saveState()) {
+      saved.tare_offset = previousOffset;
+      scale.set_offset(previousOffset);
+      Serial.println("ERROR: EEPROM did not save the tare offset.");
+      return;
+    }
     currentWeightG = 0.0f;
     weightInitialized = false;
-    Serial.println("Tare saved. Calibration factor was preserved.");
+    Serial.println("Tare offset saved to EEPROM. Calibration factor was preserved.");
     return;
   }
 
   if (strncmp(line, "cal ", 4) == 0) {
     char *end = nullptr;
     double knownMassG = strtod(line + 4, &end);
-    if (end == line + 4 || knownMassG <= 0.0) {
-      Serial.println("Use: cal 508.3");
+    if (end == line + 4 || !isfinite(knownMassG) || knownMassG <= 0.0) {
+      Serial.println("Use: cal 348 (with the 348 g mass on the tared bowl)");
+      return;
+    }
+    if (!scale.wait_ready_timeout(1500)) {
+      Serial.println("Calibration aborted: HX711 is not responding.");
       return;
     }
 
-    double rawDifference = scale.get_value(20);
-    if (rawDifference == 0.0) {
-      Serial.println("No load change detected; check the known weight.");
+    Serial.println("Reading calibration mass. Keep it still on the bowl.");
+    double rawDifference = scale.get_value(10);
+    if (!isfinite(rawDifference) || fabs(rawDifference) < 1.0) {
+      Serial.println("No useful load change detected; check tare and load-cell wiring.");
       return;
     }
 
@@ -508,14 +523,23 @@ void processSerialCommand(char *line) {
       return;
     }
 
+    float previousFactor = saved.calibration_factor;
+    bool previouslyCalibrated = calibrated;
     saved.calibration_factor = factor;
     scale.set_scale(factor);
+    if (!saveState()) {
+      saved.calibration_factor = previousFactor;
+      calibrated = previouslyCalibrated;
+      scale.set_scale(previouslyCalibrated ? previousFactor : 1.0f);
+      Serial.println("ERROR: EEPROM did not save the calibration factor.");
+      return;
+    }
     calibrated = true;
-    saveState();
     currentWeightG = 0.0f;
     weightInitialized = false;
     Serial.print("Calibration factor saved: ");
     Serial.println(factor, 6);
+    Serial.println("Calibration is saved in EEPROM. Send status to confirm.");
     Serial.println("Remove the known weight and check for approximately 0 g.");
     return;
   }
@@ -595,7 +619,7 @@ void setup() {
   if (!calibrated) {
     setMessage("Calibration needed");
     Serial.println("First-time setup: place empty bowl, send tare.");
-    Serial.println("Then place the full 500 mL bottle and send cal 508.3.");
+    Serial.println("Then place the 348 g calibration mass and send cal 348.");
     Serial.println("Type help for commands.");
   } else {
     setMessage("Ready");
